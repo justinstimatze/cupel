@@ -22,13 +22,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
 
 // LensModel is the fast/cheap per-fire model, matching lexicon's LensModel.
 // Overridable via CUPEL_LENS_MODEL.
-const LensModel = "claude-haiku-4-5-20251001"
+const LensModel = "claude-haiku-5-5"
 
 // ---- key resolution (env first, then a .env fallback for local runs) ----
 
@@ -216,12 +217,22 @@ type lensVerdict struct {
 }
 
 type msgReq struct {
-	Model      string         `json:"model"`
-	MaxTokens  int            `json:"max_tokens"`
-	System     string         `json:"system"`
-	Messages   []msgContent   `json:"messages"`
-	Tools      []toolDef      `json:"tools,omitempty"`
-	ToolChoice *toolChoiceDef `json:"tool_choice,omitempty"`
+	Model        string         `json:"model"`
+	MaxTokens    int            `json:"max_tokens"`
+	System       []sysBlock     `json:"system"`
+	Messages     []msgContent   `json:"messages"`
+	Tools        []toolDef      `json:"tools,omitempty"`
+	ToolChoice   *toolChoiceDef `json:"tool_choice,omitempty"`
+	OutputConfig map[string]any `json:"output_config,omitempty"`
+}
+
+// sysBlock is a system-prompt block. The lens and critic system prompts repeat
+// across calls, so they carry cache_control and later calls read them from the
+// prompt cache.
+type sysBlock struct {
+	Type         string         `json:"type"`
+	Text         string         `json:"text"`
+	CacheControl map[string]any `json:"cache_control,omitempty"`
 }
 type msgContent struct {
 	Role    string `json:"role"`
@@ -231,6 +242,7 @@ type toolDef struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"input_schema"`
+	Strict      bool           `json:"strict,omitempty"`
 }
 type toolChoiceDef struct {
 	Type string `json:"type"`
@@ -243,7 +255,75 @@ type msgRespBlock struct {
 	Input json.RawMessage `json:"input,omitempty"`
 }
 type msgResp struct {
-	Content []msgRespBlock `json:"content"`
+	Content    []msgRespBlock `json:"content"`
+	StopReason string         `json:"stop_reason"`
+}
+
+// errRefused is a safety-classifier decline (HTTP 200, stop_reason "refusal").
+// The caller treats it like any other lens failure: fail safe, nothing cached.
+var errRefused = errors.New("anthropic: model declined (stop_reason refusal)")
+
+// noForcedTool lists model prefixes that reject a forced tool_choice with a 400
+// (Sonnet/Opus/Fable 5.5, reachable through CUPEL_LENS_MODEL or
+// CUPEL_CRITIC_MODEL). Haiku 5.5 accepts the forced call, which also skips
+// thinking, so the default lens stays fast.
+var noForcedTool = []string{"claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5"}
+
+// toolRequest builds a request whose only answer is a call to tool. Models that
+// reject a forced call get it strict with tool_choice auto, effort low, a
+// system line asking for the call, and room for thinking on top of maxTokens.
+func toolRequest(model, system, prompt string, maxTokens int, tool toolDef) msgReq {
+	r := msgReq{
+		Model: model, MaxTokens: maxTokens,
+		Messages:   []msgContent{{Role: "user", Content: prompt}},
+		Tools:      []toolDef{tool},
+		ToolChoice: &toolChoiceDef{Type: "tool", Name: tool.Name},
+	}
+	for _, p := range noForcedTool {
+		if strings.HasPrefix(model, p) {
+			tool.Strict = true
+			tool.InputSchema = closedSchema(tool.InputSchema)
+			r.Tools = []toolDef{tool}
+			r.ToolChoice = &toolChoiceDef{Type: "auto"}
+			r.OutputConfig = map[string]any{"effort": "low"}
+			r.MaxTokens += 4096
+			system += "\n\nAnswer only by calling the " + tool.Name + " tool, exactly once."
+			break
+		}
+	}
+	r.System = []sysBlock{{Type: "text", Text: system, CacheControl: map[string]any{"type": "ephemeral"}}}
+	return r
+}
+
+// closedSchema returns a copy of an object schema with additionalProperties
+// false, which strict tools require, and every property required: under strict
+// decoding an optional field is simply left out, which dropped engine and
+// confidence from Sonnet 5.5 verdicts. Nullable fields still allow "none".
+func closedSchema(s map[string]any) map[string]any {
+	out := make(map[string]any, len(s)+1)
+	for k, v := range s {
+		out[k] = v
+	}
+	out["additionalProperties"] = false
+	if props, ok := s["properties"].(map[string]any); ok {
+		req := make([]string, 0, len(props))
+		for k := range props {
+			req = append(req, k)
+		}
+		sort.Strings(req)
+		out["required"] = req
+	}
+	return out
+}
+
+// toolInput returns the input of the first call to the named tool, or nil.
+func (mr msgResp) toolInput(name string) json.RawMessage {
+	for _, b := range mr.Content {
+		if b.Type == "tool_use" && b.Name == name && len(b.Input) > 0 {
+			return b.Input
+		}
+	}
+	return nil
 }
 
 // lensVerdictTool defines the structured-output tool the lens forces Haiku to
@@ -293,12 +373,8 @@ func callLens(ctx context.Context, key, system, prompt string) (lensVerdict, err
 	if key == "" {
 		return out, errors.New("no api key")
 	}
-	body, err := json.Marshal(msgReq{
-		Model: lensModel(), MaxTokens: 200, System: system,
-		Messages:   []msgContent{{Role: "user", Content: prompt}},
-		Tools:      []toolDef{lensVerdictTool},
-		ToolChoice: &toolChoiceDef{Type: "tool", Name: "verdict"},
-	})
+	// 260 = the old 200 scaled for the 5.x tokenizer (same text, ~30% more tokens).
+	body, err := json.Marshal(toolRequest(lensModel(), system, prompt, 260, lensVerdictTool))
 	if err != nil {
 		return out, fmt.Errorf("anthropic: marshal request: %w", err)
 	}
@@ -322,15 +398,15 @@ func callLens(ctx context.Context, key, system, prompt string) (lensVerdict, err
 	if err := json.NewDecoder(resp.Body).Decode(&mr); err != nil {
 		return out, err
 	}
-	// Structured-output path: the request forces a tool_use call whose input
-	// matches the verdict schema. This is the canonical path; the parseLens-
-	// Response fallback below covers older deployments or unexpected shapes.
-	for _, b := range mr.Content {
-		if b.Type == "tool_use" && b.Name == "verdict" && len(b.Input) > 0 {
-			var v lensVerdict
-			if json.Unmarshal(b.Input, &v) == nil {
-				return v, nil
-			}
+	if mr.StopReason == "refusal" {
+		return out, errRefused
+	}
+	// Structured-output path: the verdict tool call. This is the canonical path;
+	// the parseLensResponse fallback below covers unexpected shapes.
+	if in := mr.toolInput("verdict"); in != nil {
+		var v lensVerdict
+		if json.Unmarshal(in, &v) == nil {
+			return v, nil
 		}
 	}
 	// Free-form text fallback (handles models that ignore tool_choice or any

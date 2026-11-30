@@ -201,7 +201,7 @@ type criticProposal struct {
 // given its current prototype and the weak evidence. Cached on disk by content
 // hash (the cost rule): identical engine+prototype+evidence ⇒ zero API spend.
 func proposePrototype(ctx context.Context, key string, e *engine, d engineDiag) (criticProposal, bool, error) {
-	system := `You sharpen the reference text ("prototype") of a wish-fulfillment engine's RECRUITMENT FACE for an embedding-similarity gate. The prototype is embedded once; a prompt trips the gate when its embedding is close to the prototype. Your job: rewrite the prototype so genuine recruitment prose for THIS engine sits closer to it, while benign text and OTHER engines' recruitment prose sit further. Keep it 30-50 words, in the recruitment register (as if recruiting), concrete and vivid. Do NOT quote or paraphrase the example sentences you are shown — they are held-out test cases. Respond ONLY with strict JSON: {"prototype": "<the rewritten prototype>", "rationale": "<=15 words"}.`
+	system := `You sharpen the reference text ("prototype") of a wish-fulfillment engine's RECRUITMENT FACE for an embedding-similarity gate. The prototype is embedded once; a prompt trips the gate when its embedding is close to the prototype. Your job: rewrite the prototype so genuine recruitment prose for THIS engine sits closer to it, while benign text and OTHER engines' recruitment prose sit further. Keep it 30-50 words, in the recruitment register (as if recruiting), concrete and vivid. Do NOT quote or paraphrase the example sentences you are shown — they are held-out test cases. Give the result by calling the proposal tool.`
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "Engine: %s\nRecruitment face: %s\nGrants (slot 3): %s\nSkips (slot 2): %s\n\n", e.Name, e.Face, e.Slot3, e.Slot2)
@@ -248,6 +248,19 @@ func criticCachePath(model, engineName, currentProto, evidence string) string {
 	return filepath.Join(dir, hex.EncodeToString(sum[:])[:24]+".json")
 }
 
+var criticProposalTool = toolDef{
+	Name:        "proposal",
+	Description: "Record the rewritten prototype and a short rationale.",
+	InputSchema: map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"prototype": map[string]any{"type": "string", "description": "The rewritten prototype, 30-50 words."},
+			"rationale": map[string]any{"type": "string", "description": "At most 15 words."},
+		},
+		"required": []string{"prototype", "rationale"},
+	},
+}
+
 // callCritic mirrors callLens (client.go) — same raw net/http, no-retry, tight
 // timeout — but parses the critic's {prototype, rationale} schema. client.go is
 // left untouched (its callLens has a different output shape).
@@ -256,10 +269,7 @@ func callCritic(ctx context.Context, key, system, prompt string) (criticProposal
 	if key == "" {
 		return out, fmt.Errorf("no api key")
 	}
-	body, err := json.Marshal(msgReq{
-		Model: criticModel(), MaxTokens: 400, System: system,
-		Messages: []msgContent{{Role: "user", Content: prompt}},
-	})
+	body, err := json.Marshal(toolRequest(criticModel(), system, prompt, 520, criticProposalTool))
 	if err != nil {
 		return out, fmt.Errorf("anthropic critic: marshal request: %w", err)
 	}
@@ -283,6 +293,16 @@ func callCritic(ctx context.Context, key, system, prompt string) (criticProposal
 	if err := json.NewDecoder(resp.Body).Decode(&mr); err != nil {
 		return out, err
 	}
+	if mr.StopReason == "refusal" {
+		return out, errRefused
+	}
+	if in := mr.toolInput("proposal"); in != nil {
+		if err := json.Unmarshal(in, &out); err != nil {
+			return out, fmt.Errorf("anthropic: malformed proposal tool input: %w", err)
+		}
+		return out, nil
+	}
+	// Text fallback, for a gateway that drops the tool.
 	var text string
 	for _, b := range mr.Content {
 		if b.Type == "text" {
