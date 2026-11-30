@@ -146,7 +146,7 @@ Env:
   CUPEL_GATE_THRESHOLD=<f>   embedding-gate cosine cutoff (default 0.57)
   CUPEL_EMBED_MODEL=<name>   ollama embedder (default nomic-embed-text)
   CUPEL_OLLAMA_URL=<url>     ollama base url (default http://localhost:11434)
-  CUPEL_LENS_MODEL=<id>      lens model (default claude-haiku-4-5-20251001)
+  CUPEL_LENS_MODEL=<id>      lens model (default claude-haiku-5-5)
   CUPEL_LENS_DISABLED=1      force gate-only (no API calls) without removing the key
   CUPEL_ENV_FILE=<path>      .env to source the key from (default ~/.claude/cupel/.env)
   CUPEL_HTTP_TIMEOUT_MS=<n>  gate+lens timeout (default 8000)
