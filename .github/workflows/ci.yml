@@ -42,3 +42,21 @@ jobs:
         run: go run ./cmd/cupel quotes-audit
       - name: notebook-leak-audit
         run: ./scripts/notebook-leak-audit --quiet
+      # The site build, so a web dependency bump is built before it can merge.
+      # Same steps as pages.yml, without the upload.
+      - name: build catalog JSON
+        run: go run ./cmd/cupel build-data
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: install web deps
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+      - name: build Astro site
+        working-directory: web
+        run: pnpm build
