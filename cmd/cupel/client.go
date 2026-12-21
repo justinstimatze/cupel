@@ -267,7 +267,7 @@ var errRefused = errors.New("anthropic: model declined (stop_reason refusal)")
 // (Sonnet/Opus/Fable 5.5, reachable through CUPEL_LENS_MODEL or
 // CUPEL_CRITIC_MODEL). Haiku 5.5 accepts the forced call, which also skips
 // thinking, so the default lens stays fast.
-var noForcedTool = []string{"claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5"}
+var noForcedTool = []string{"claude-sonnet-5-6", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5"}
 
 // toolRequest builds a request whose only answer is a call to tool. Models that
 // reject a forced call get it strict with tool_choice auto, effort low, a
